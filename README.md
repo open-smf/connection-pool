@@ -236,8 +236,11 @@ connection count includes connections being created and borrowed connections
 that have not yet been returned.
 
 Pool sizes must satisfy `0 <= minActive <= maxActive` and `maxActive >= 1`;
-time values must be finite, non-negative numbers. Set `minActive` explicitly
+time values must be finite, non-negative numbers. With `maxWaitTime` set to 0,
+borrowing throws immediately when all slots are in use. Set `minActive` explicitly
 when setting `maxActive` below its default of 20.
+
+Before reusing a PDO connection, the pool rolls back any open transaction.
 
 The PostgreSQL coroutine connector cannot currently detect stale connections,
 and PDO connection checks depend on the PDO driver. Test these connectors

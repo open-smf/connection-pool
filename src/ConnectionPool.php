@@ -30,6 +30,11 @@ class ConnectionPool implements ConnectionPoolInterface
     /**@var Channel The connection pool */
     protected $pool;
 
+    /**@var Channel Signals an idle connection or a free slot to waiting borrowers. */
+    private $availability;
+
+    private $waitingBorrowers = 0;
+
     /**@var ConnectorInterface The connector */
     protected $connector;
 
@@ -103,6 +108,7 @@ class ConnectionPool implements ConnectionPoolInterface
         }
         $this->initialized = true;
         $this->pool = new Channel($this->maxActive);
+        $this->availability = new Channel($this->maxActive);
         $this->balancerTimerId = $this->startBalanceTimer($this->idleCheckInterval);
         Coroutine::create(function () {
             for ($i = 0; $i < $this->minActive && !$this->closed; $i++) {
@@ -116,7 +122,7 @@ class ConnectionPool implements ConnectionPoolInterface
                     break;
                 }
                 $this->connectionStates[$connection] = 'idle';
-                if (!$this->pool->push($connection, static::CHANNEL_TIMEOUT)) {
+                if (!$this->enqueueIdleConnection($connection)) {
                     $this->removeConnection($connection);
                 }
             }
@@ -135,53 +141,58 @@ class ConnectionPool implements ConnectionPoolInterface
         if (!$this->initialized) {
             throw new \RuntimeException('Please initialize the connection pool first, call $pool->init().');
         }
-        if ($this->closed) {
-            throw new \RuntimeException('Connection pool is closed.');
-        }
-        if ($this->pool->isEmpty()) {
-            // Create more connections
+        $deadline = null;
+        while (!$this->closed) {
+            if (!$this->pool->isEmpty()) {
+                $connection = $this->pool->pop(static::CHANNEL_TIMEOUT);
+                $this->connectionStates[$connection] = 'borrowed';
+                try {
+                    if (!$this->connector->isConnected($connection)) {
+                        $this->removeConnection($connection);
+                        continue;
+                    }
+                    $this->connector->reset($connection, $this->connectionConfig);
+                } catch (\Throwable $e) {
+                    $this->removeConnection($connection);
+                    throw $e;
+                }
+                if ($this->closed) {
+                    $this->removeConnection($connection);
+                    break;
+                }
+                return $connection;
+            }
             if ($this->connectionCount < $this->maxActive) {
                 return $this->createConnection();
             }
+
+            // A wake-up is a hint. Another coroutine may take the slot first.
+            $now = microtime(true);
+            $deadline = $deadline ?? ($now + $this->maxWaitTime);
+            $remaining = $deadline - $now;
+            if ($remaining <= 0) {
+                break;
+            }
+            $this->waitingBorrowers++;
+            try {
+                if (!$this->availability->pop($remaining)) {
+                    break;
+                }
+            } finally {
+                $this->waitingBorrowers--;
+            }
         }
 
-        $connection = $this->pool->pop($this->maxWaitTime);
-        if ($connection === false) {
-            if ($this->closed) {
-                throw new \RuntimeException('Connection pool is closed.');
-            }
-            $exception = new BorrowConnectionTimeoutException(sprintf(
-                'Borrow the connection timeout in %.2f(s), connections in pool: %d, all connections: %d',
-                $this->maxWaitTime,
-                $this->pool->length(),
-                $this->connectionCount
-            ));
-            $exception->setTimeout($this->maxWaitTime);
-            throw $exception;
-        }
         if ($this->closed) {
-            $this->removeConnection($connection);
             throw new \RuntimeException('Connection pool is closed.');
         }
-        $this->connectionStates[$connection] = 'borrowed';
-        try {
-            if ($this->connector->isConnected($connection)) {
-                $this->connector->reset($connection, $this->connectionConfig);
-            } else {
-                $this->removeConnection($connection);
-                return $this->createConnection();
-            }
-        } catch (\Throwable $e) {
-            if (isset($this->connectionStates[$connection])) {
-                $this->removeConnection($connection);
-            }
-            throw $e;
-        }
-        if ($this->closed) {
-            $this->removeConnection($connection);
-            throw new \RuntimeException('Connection pool is closed.');
-        }
-        return $connection;
+        $exception = new BorrowConnectionTimeoutException(sprintf(
+            'Borrow the connection timeout in %.2f(s), connections in pool: %d, all connections: %d',
+            $this->maxWaitTime,
+            $this->pool->length(),
+            $this->connectionCount
+        ));
+        throw $exception->setTimeout($this->maxWaitTime);
     }
 
     /**
@@ -207,7 +218,7 @@ class ConnectionPool implements ConnectionPoolInterface
         }
         $this->lastActiveTime[$connection] = time();
         $this->connectionStates[$connection] = 'idle';
-        if (!$this->pool->push($connection, static::CHANNEL_TIMEOUT)) {
+        if (!$this->enqueueIdleConnection($connection)) {
             $this->removeConnection($connection);
             return false;
         }
@@ -245,6 +256,7 @@ class ConnectionPool implements ConnectionPoolInterface
             return false;
         }
         $this->closed = true;
+        $this->availability->close();
         swoole_timer_clear($this->balancerTimerId);
         Coroutine::create(function () {
             while (true) {
@@ -294,12 +306,28 @@ class ConnectionPool implements ConnectionPoolInterface
             }
 
             foreach ($validConnections as $validConnection) {
-                $ret = !$this->closed && $this->pool->push($validConnection, static::CHANNEL_TIMEOUT);
+                $ret = !$this->closed && $this->enqueueIdleConnection($validConnection);
                 if ($ret === false) {
                     $this->removeConnection($validConnection);
                 }
             }
         });
+    }
+
+    private function enqueueIdleConnection($connection): bool
+    {
+        if (!$this->pool->push($connection, static::CHANNEL_TIMEOUT)) {
+            return false;
+        }
+        $this->notifyBorrower();
+        return true;
+    }
+
+    private function notifyBorrower()
+    {
+        if ($this->waitingBorrowers > 0 && !$this->closed && !$this->availability->isFull()) {
+            $this->availability->push(true, static::CHANNEL_TIMEOUT);
+        }
     }
 
     protected function createConnection()
@@ -312,6 +340,7 @@ class ConnectionPool implements ConnectionPoolInterface
             }
         } catch (\Throwable $e) {
             $this->connectionCount--;
+            $this->notifyBorrower();
             throw $e;
         }
         $this->connectionStates[$connection] = 'borrowed';
@@ -330,6 +359,7 @@ class ConnectionPool implements ConnectionPoolInterface
         }
         unset($this->connectionStates[$connection], $this->lastActiveTime[$connection]);
         $this->connectionCount--;
+        $this->notifyBorrower();
         Coroutine::create(function () use ($connection) {
             try {
                 $this->connector->disconnect($connection);
