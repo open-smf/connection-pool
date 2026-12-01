@@ -137,17 +137,145 @@ class ConnectionPoolTest extends TestCase
         });
     }
 
-    public function testReturnToFullPoolDiscardsConnection(): void
+    public function testDuplicateAndForeignReturnsAreRejected(): void
+    {
+        $this->inCoroutine(function () {
+            $pool = new ConnectionPool(['minActive' => 0, 'maxActive' => 2], new TestConnector(), []);
+            $pool->init();
+            $connection = $pool->borrow();
+            self::assertTrue($pool->return($connection));
+            foreach ([$connection, new TestConnection()] as $invalid) {
+                try { $pool->return($invalid); self::fail('Expected invalid return exception'); }
+                catch (RuntimeException $e) { self::assertStringContainsString('does not belong', $e->getMessage()); }
+            }
+            self::assertSame(1, $pool->getConnectionCount());
+            self::assertSame(1, $pool->getIdleCount());
+            $pool->close();
+        });
+    }
+
+    public function testFailureToConnectDoesNotConsumeCapacity(): void
+    {
+        $this->inCoroutine(function () {
+            $connector = new class extends TestConnector {
+                public $fail = true;
+                public function connect(array $config) {
+                    if ($this->fail) { throw new RuntimeException('connect failed'); }
+                    return parent::connect($config);
+                }
+            };
+            $pool = new ConnectionPool(['minActive' => 0, 'maxActive' => 1], $connector, []);
+            $pool->init();
+            try { $pool->borrow(); self::fail('Expected failure'); } catch (RuntimeException $e) { self::assertSame('connect failed', $e->getMessage()); }
+            self::assertSame(0, $pool->getConnectionCount());
+            $connector->fail = false;
+            $connection = $pool->borrow();
+            self::assertSame(1, $pool->getConnectionCount());
+            $pool->return($connection);
+            $pool->close();
+            self::assertSame(0, $pool->getConnectionCount());
+        });
+    }
+
+    public function testClosedPoolRejectsBorrowAndDiscardsOutstandingConnection(): void
     {
         $this->inCoroutine(function () {
             $connector = new TestConnector();
-            $pool = new ConnectionPool(['minActive' => 1, 'maxActive' => 1], $connector, []);
+            $pool = new ConnectionPool(['minActive' => 0, 'maxActive' => 1], $connector, []);
             $pool->init();
-            $extra = new TestConnection();
-            self::assertFalse($pool->return($extra));
-            self::assertSame([$extra], $connector->disconnected);
+            $connection = $pool->borrow();
+            $pool->close();
+            self::assertFalse($pool->return($connection));
+            self::assertSame([$connection], $connector->disconnected);
+            self::assertSame(0, $pool->getConnectionCount());
+            $this->expectExceptionMessage('Connection pool is closed');
+            $pool->borrow();
+        });
+    }
+
+    public function testCloseWakesWaitingBorrowers(): void
+    {
+        $this->inCoroutine(function () {
+            $pool = new ConnectionPool(['minActive' => 0, 'maxActive' => 1, 'maxWaitTime' => 1], new TestConnector(), []);
+            $pool->init();
+            $connection = $pool->borrow();
+            Coroutine::create(function () use ($pool) { Coroutine::sleep(0.01); $pool->close(); });
+            try { $pool->borrow(); self::fail('Expected closed exception'); }
+            catch (RuntimeException $e) { self::assertStringContainsString('closed', $e->getMessage()); }
+            self::assertFalse($pool->return($connection));
+        });
+    }
+
+    public function testPrewarmingAndConcurrentBorrowRespectMaximum(): void
+    {
+        $this->inCoroutine(function () {
+            $connector = new class extends TestConnector {
+                public function connect(array $config) { Coroutine::sleep(0.02); return parent::connect($config); }
+            };
+            $pool = new ConnectionPool(['minActive' => 2, 'maxActive' => 2], $connector, []);
+            $pool->init();
+            $connection = $pool->borrow();
+            Coroutine::sleep(0.05);
+            self::assertSame(2, $pool->getConnectionCount());
+            self::assertCount(2, $connector->created);
+            $pool->return($connection);
             $pool->close();
         });
+    }
+
+    public function testResetFailureDiscardsConnection(): void
+    {
+        $this->inCoroutine(function () {
+            $connector = new class extends TestConnector {
+                public function reset($connection, array $config) { throw new RuntimeException('reset failed'); }
+            };
+            $pool = new ConnectionPool(['minActive' => 1, 'maxActive' => 1], $connector, []);
+            $pool->init();
+            try { $pool->borrow(); self::fail('Expected reset failure'); }
+            catch (RuntimeException $e) { self::assertSame('reset failed', $e->getMessage()); }
+            self::assertSame(0, $pool->getConnectionCount());
+            self::assertCount(1, $connector->disconnected);
+            $pool->close();
+        });
+    }
+
+    public function testCloseWhileResettingDiscardsConnection(): void
+    {
+        $this->inCoroutine(function () {
+            $connector = new class extends TestConnector {
+                public function reset($connection, array $config) { Coroutine::sleep(0.02); }
+            };
+            $pool = new ConnectionPool(['minActive' => 1, 'maxActive' => 1], $connector, []);
+            $pool->init();
+            Coroutine::create(function () use ($pool) { Coroutine::sleep(0.005); $pool->close(); });
+            try { $pool->borrow(); self::fail('Expected closed exception'); }
+            catch (RuntimeException $e) { self::assertStringContainsString('closed', $e->getMessage()); }
+            self::assertSame(0, $pool->getConnectionCount());
+            self::assertCount(1, $connector->disconnected);
+        });
+    }
+
+    public function testCloseDuringConnectionCreationDisposesConnection(): void
+    {
+        $this->inCoroutine(function () {
+            $connector = new class extends TestConnector {
+                public function connect(array $config) { Coroutine::sleep(0.02); return parent::connect($config); }
+            };
+            $pool = new ConnectionPool(['minActive' => 1, 'maxActive' => 1], $connector, []);
+            $pool->init();
+            $pool->close();
+            Coroutine::sleep(0.05);
+            self::assertSame(0, $pool->getConnectionCount());
+            self::assertCount(1, $connector->disconnected);
+        });
+    }
+
+    public function testInvalidPoolConfigurationIsRejected(): void
+    {
+        foreach ([['minActive' => 2, 'maxActive' => 1], ['minActive' => -1], ['maxActive' => 0], ['maxWaitTime' => -1], ['maxIdleTime' => INF], ['idleCheckInterval' => 'bad']] as $config) {
+            try { new ConnectionPool($config, new TestConnector(), []); self::fail('Expected invalid configuration'); }
+            catch (InvalidArgumentException $e) { self::assertNotSame('', $e->getMessage()); }
+        }
     }
 
     public function testBalancerRemovesExpiredConnectionsButKeepsMinimumAndRecentOnes(): void
