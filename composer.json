@@ -35,6 +35,10 @@
   "prefer-stable": true,
   "minimum-stability": "dev",
   "require-dev": {
-    "swoole/ide-helper": "@dev"
+    "swoole/ide-helper": "@dev",
+    "phpunit/phpunit": "^9.6"
+  },
+  "scripts": {
+    "test": "phpunit"
   }
 }
