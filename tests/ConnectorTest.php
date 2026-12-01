@@ -11,12 +11,12 @@ namespace Swoole\Coroutine {
     }
     if (!class_exists(Redis::class)) {
         class Redis {
-            public static $result = true;
+            public static $result = true, $authResult = true, $selectResult = true;
             public $connected = true, $errCode = 42, $errMsg = 'redis error', $calls = [];
             public function __construct($options = []) { $this->calls[] = ['options', $options]; }
             public function connect($host, $port) { $this->calls[] = ['connect', $host, $port]; return self::$result; }
-            public function auth($password) { $this->calls[] = ['auth', $password]; }
-            public function select($database) { $this->calls[] = ['select', $database]; }
+            public function auth($password) { $this->calls[] = ['auth', $password]; return self::$authResult; }
+            public function select($database) { $this->calls[] = ['select', $database]; return self::$selectResult; }
             public function setDefer($value) { $this->calls[] = ['defer', $value]; }
             public function close() { $this->calls[] = ['close']; }
         }
@@ -32,11 +32,11 @@ namespace Swoole\Coroutine {
 namespace {
     if (!class_exists('Redis')) {
         class Redis {
-            public static $result = true;
+            public static $result = true, $authResult = true, $selectResult = true;
             public $calls = [], $connected = true;
             public function connect($host, $port, $timeout) { $this->calls[] = ['connect', $host, $port, $timeout]; return self::$result; }
-            public function auth($password) { $this->calls[] = ['auth', $password]; }
-            public function select($database) { $this->calls[] = ['select', $database]; }
+            public function auth($password) { $this->calls[] = ['auth', $password]; return self::$authResult; }
+            public function select($database) { $this->calls[] = ['select', $database]; return self::$selectResult; }
             public function setOption($key, $value) { $this->calls[] = ['option', $key, $value]; }
             public function close() { $this->calls[] = ['close']; }
             public function isConnected() { return $this->connected; }
@@ -117,6 +117,28 @@ namespace {
             \Swoole\Coroutine\Redis::$result = false;
             $this->expectExceptionMessage('Failed to connect Redis server: [42] redis error');
             $connector->connect(['host' => 'db', 'port' => 123]);
+        }
+
+        public function testRedisAuthenticationAndSelectionFailures()
+        {
+            foreach ([\Swoole\Coroutine\Redis::class => CoroutineRedisConnector::class, \Redis::class => PhpRedisConnector::class] as $client => $connectorClass) {
+                $this->requireDouble($client);
+                $connector = new $connectorClass();
+                $config = ['host' => 'db', 'port' => 123, 'password' => 'secret', 'database' => 1];
+                $client::$authResult = false;
+                try { $connector->connect($config); self::fail('Expected authentication failure'); }
+                catch (RuntimeException $e) { self::assertNotFalse(strpos($e->getMessage(), 'authenticate')); }
+                $client::$authResult = true;
+                $client::$selectResult = false;
+                try { $connector->connect($config); self::fail('Expected selection failure'); }
+                catch (RuntimeException $e) { self::assertNotFalse(strpos($e->getMessage(), 'select')); }
+                $client::$selectResult = true;
+                $connection = $connector->connect($config);
+                $client::$selectResult = false;
+                try { $connector->reset($connection, $config); self::fail('Expected reset failure'); }
+                catch (RuntimeException $e) { self::assertNotFalse(strpos($e->getMessage(), 'select')); }
+                $client::$selectResult = true;
+            }
         }
 
         public function testPhpRedisConnector()

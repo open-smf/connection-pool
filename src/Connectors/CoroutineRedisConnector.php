@@ -16,11 +16,17 @@ class CoroutineRedisConnector implements ConnectorInterface
         if (isset($config['password'])) {
             $config['password'] = (string)$config['password'];
             if ($config['password'] !== '') {
-                $connection->auth($config['password']);
+                if ($connection->auth($config['password']) === false) {
+                    $connection->close();
+                    throw new \RuntimeException('Failed to authenticate Redis connection.');
+                }
             }
         }
         if (isset($config['database'])) {
-            $connection->select($config['database']);
+            if ($connection->select($config['database']) === false) {
+                $connection->close();
+                throw new \RuntimeException('Failed to select Redis database.');
+            }
         }
         return $connection;
     }
@@ -42,7 +48,9 @@ class CoroutineRedisConnector implements ConnectorInterface
         /**@var Redis $connection */
         $connection->setDefer(false);
         if (isset($config['database'])) {
-            $connection->select($config['database']);
+            if ($connection->select($config['database']) === false) {
+                throw new \RuntimeException('Failed to select Redis database.');
+            }
         }
     }
 

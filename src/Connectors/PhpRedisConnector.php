@@ -14,11 +14,17 @@ class PhpRedisConnector implements ConnectorInterface
         if (isset($config['password'])) {
             $config['password'] = (string)$config['password'];
             if ($config['password'] !== '') {
-                $connection->auth($config['password']);
+                if ($connection->auth($config['password']) === false) {
+                    $connection->close();
+                    throw new \RuntimeException('Failed to authenticate Redis connection.');
+                }
             }
         }
         if (isset($config['database'])) {
-            $connection->select($config['database']);
+            if ($connection->select($config['database']) === false) {
+                $connection->close();
+                throw new \RuntimeException('Failed to select Redis database.');
+            }
         }
         foreach ($config['options'] ?? [] as $key => $value) {
             $connection->setOption($key, $value);
@@ -42,7 +48,9 @@ class PhpRedisConnector implements ConnectorInterface
     {
         /**@var \Redis $connection */
         if (isset($config['database'])) {
-            $connection->select($config['database']);
+            if ($connection->select($config['database']) === false) {
+                throw new \RuntimeException('Failed to select Redis database.');
+            }
         }
     }
 

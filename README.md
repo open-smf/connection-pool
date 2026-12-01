@@ -228,3 +228,17 @@ The connection pool tests require the Swoole extension and run inside real corou
 no database server is needed. Connector tests use test doubles for the Redis and
 Swoole database clients, and skip the corresponding test if that client class is
 provided by an installed extension. The SQLite PDO test requires `pdo_sqlite`.
+
+A pool accepts only connections borrowed from that pool, and each borrowed
+connection must be returned once. After `close()`, borrowing throws an exception;
+returning an outstanding connection disconnects it and returns `false`. The
+connection count includes connections being created and borrowed connections
+that have not yet been returned.
+
+Pool sizes must satisfy `0 <= minActive <= maxActive` and `maxActive >= 1`;
+time values must be finite, non-negative numbers. Set `minActive` explicitly
+when setting `maxActive` below its default of 20.
+
+The PostgreSQL coroutine connector cannot currently detect stale connections,
+and PDO connection checks depend on the PDO driver. Test these connectors
+against the database and driver used by your application.
