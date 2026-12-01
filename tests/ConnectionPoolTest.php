@@ -119,6 +119,77 @@ class ConnectionPoolTest extends TestCase
         });
     }
 
+    public function testWaitersCanCreateAfterPrewarmingFails(): void
+    {
+        $this->inCoroutine(function () {
+            $connector = new class extends TestConnector {
+                public $gate;
+                public $attempts = 0;
+
+                public function connect(array $config)
+                {
+                    if (++$this->attempts === 1) {
+                        $this->gate->pop();
+                        throw new RuntimeException('Prewarming failed');
+                    }
+                    return parent::connect($config);
+                }
+            };
+            $connector->gate = new Coroutine\Channel(1);
+            $pool = new ConnectionPool(['minActive' => 1, 'maxActive' => 1, 'maxWaitTime' => 0.5], $connector, []);
+            $pool->init();
+            $results = new Coroutine\Channel(2);
+            try {
+                for ($i = 0; $i < 2; $i++) {
+                    Coroutine::create(function () use ($pool, $results) {
+                        try {
+                            $connection = $pool->borrow();
+                            $pool->return($connection);
+                            $results->push($connection);
+                        } catch (Throwable $e) {
+                            $results->push($e);
+                        }
+                    });
+                }
+                $connector->gate->push(true);
+                $first = $results->pop(1);
+                self::assertInstanceOf(TestConnection::class, $first);
+                self::assertSame($first, $results->pop(1));
+                self::assertSame(2, $connector->attempts);
+                self::assertSame(1, $pool->getIdleCount());
+            } finally {
+                $pool->close();
+            }
+        });
+    }
+
+    public function testZeroWaitOnlyFailsWhenPoolIsExhausted(): void
+    {
+        $this->inCoroutine(function () {
+            $pool = new ConnectionPool(['minActive' => 0, 'maxActive' => 1, 'maxWaitTime' => 0], new TestConnector(), []);
+            $pool->init();
+            try {
+                $connection = $pool->borrow();
+                $timeout = null;
+                Coroutine::create(function () use ($pool, &$timeout) {
+                    try {
+                        $pool->borrow();
+                    } catch (BorrowConnectionTimeoutException $e) {
+                        $timeout = $e->getTimeout();
+                    } catch (RuntimeException $e) {
+                        // Closing the pool also releases the coroutine on a test failure.
+                    }
+                });
+                self::assertSame(0.0, $timeout);
+                $pool->return($connection);
+                self::assertSame($connection, $pool->borrow());
+                $pool->return($connection);
+            } finally {
+                $pool->close();
+            }
+        });
+    }
+
     public function testDisconnectedConnectionIsReplaced(): void
     {
         $this->inCoroutine(function () {

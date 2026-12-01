@@ -32,7 +32,9 @@ class PDOConnector implements ConnectorInterface
 
     public function reset($connection, array $config)
     {
-
+        if ($connection->inTransaction() && !$connection->rollBack()) {
+            throw new \RuntimeException('Failed to roll back the open PDO transaction.');
+        }
     }
 
     public function validate($connection): bool
