@@ -229,6 +229,16 @@ no database server is needed. Connector tests use test doubles for the Redis and
 Swoole database clients, and skip the corresponding test if that client class is
 provided by an installed extension. The SQLite PDO test requires `pdo_sqlite`.
 
+For the real MySQL concurrency test, provide a dedicated test instance and a
+user allowed to terminate its own connections. The script uses PDO MySQL and
+Swoole coroutine hooks and deliberately terminates one of its connections.
+
+```sh
+MYSQL_TEST_DSN='mysql:host=127.0.0.1;port=3306' \
+MYSQL_TEST_USER=test MYSQL_TEST_PASSWORD=secret \
+php tests/integration/mysql-concurrency.php
+```
+
 A pool accepts only connections borrowed from that pool, and each borrowed
 connection must be returned once. After `close()`, borrowing throws an exception;
 returning an outstanding connection disconnects it and returns `false`. The
