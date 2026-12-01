@@ -221,3 +221,10 @@ $server->start();
 ## License
 
 [MIT](LICENSE)
+## Tests
+
+Install the development dependencies with `composer install`, then run `composer test`.
+The connection pool tests require the Swoole extension and run inside real coroutines;
+no database server is needed. Connector tests use test doubles for the Redis and
+Swoole database clients, and skip the corresponding test if that client class is
+provided by an installed extension. The SQLite PDO test requires `pdo_sqlite`.
